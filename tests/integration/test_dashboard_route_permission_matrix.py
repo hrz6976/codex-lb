@@ -74,7 +74,7 @@ EXPECTED_REQUIREMENTS: dict[tuple[str, str], PermissionRequirement] = {
     ("POST", "/api/firewall/ips"): PermissionRequirement(Permission.SECURITY_WRITE),
     ("DELETE", "/api/firewall/ips/{ip_address}"): PermissionRequirement(Permission.SECURITY_WRITE),
     ("POST", "/api/settings/upstream-proxy/endpoints"): PermissionRequirement(Permission.SECURITY_WRITE),
-    # Guest-restricted reads (PR-0a-2): inventories and topology are not guest-safe.
+    # Inventory reads include guests; topology reads remain privileged.
     ("GET", "/api/api-keys"): PermissionRequirement(Permission.API_KEYS_READ),
     ("GET", "/api/api-keys/"): PermissionRequirement(Permission.API_KEYS_READ),
     ("GET", "/api/api-keys/{key_id}/trends"): PermissionRequirement(Permission.API_KEYS_READ),

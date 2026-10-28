@@ -85,3 +85,6 @@ the configured identity header. Missing captured provenance fails closed.
 This applies the existing raw-peer trust model from proxy locality and API
 firewall checks to dashboard header authentication. Identity cardinality, group
 parsing, role mapping, and password fallback keep their existing contracts.
+
+## Guest API usage
+This fork exposes the read-only API inventory to guests so visitors can compare recent seven-day usage. For example, a guest can compare key cost and filter request logs by key, but cannot regenerate a key. Key names, prefixes, limits and assignments are visible; plaintext keys are never returned by reads. Account emails in usage details use the same masking as account lists. Viewer grants are unchanged.
