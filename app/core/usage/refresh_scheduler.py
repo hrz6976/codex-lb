@@ -9,11 +9,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol, cast
 
-from app.core.balancer.logic import RATE_LIMITED_MIN_COOLDOWN_SECONDS
+from app.core.balancer.logic import RATE_LIMITED_MIN_COOLDOWN_SECONDS, reauth_reason_blocks_routing
 from app.core.plan_types import normalize_account_plan_type
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.scheduling.leader_election_handle import get_leader_election as _get_leader_election
 from app.core.usage import capacity_for_plan, default_window_minutes, select_long_window_entry
+from app.core.usage.pool_notifications import BarkPoolNotifier
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS
 from app.core.utils.time import naive_utc_to_epoch
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, UsageHistory
@@ -21,9 +22,12 @@ from app.db.session import detach_session_objects, get_background_session
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.limit_warmup.repository import LimitWarmupRepository
+from app.modules.limit_warmup.reset_evidence import recover_current_reset_evidence
 from app.modules.limit_warmup.service import (
     LimitWarmupService,
     StreamingLimitWarmupSender,
+    UsageResetEvidence,
+    is_short_window_primary_sample,
     usage_reset_confirmed,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
@@ -32,6 +36,7 @@ from app.modules.proxy.rate_limit_cache import get_rate_limit_headers_cache
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.settings.repository import SettingsRepository
 from app.modules.usage import updater as usage_updater_module
+from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import UsageRepository
 from app.modules.usage.updater import build_background_usage_updater
 
@@ -171,10 +176,12 @@ class _BackgroundRequestLogsRepository:
 class UsageRefreshScheduler:
     interval_seconds: int
     enabled: bool
+    notifier: BarkPoolNotifier = field(default_factory=BarkPoolNotifier)
     _next_account_index: int = 0
     _task: asyncio.Task[None] | None = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _stagger_short_window_eligible: dict[str, bool] = field(default_factory=dict)
 
     async def start(self) -> None:
         if not self.enabled:
@@ -245,41 +252,92 @@ class UsageRefreshScheduler:
 
                 updater = build_background_usage_updater()
                 refresh_started_at = usage_updater_module.utcnow()
-                usage_written = await updater.refresh_accounts([selected_account], before_primary)
-                if usage_written:
-                    async with get_background_session() as session:
-                        usage_repo = UsageRepository(session)
-                        accounts_repo = AccountsRepository(session)
-                        settings_repo = SettingsRepository(session)
-                        after_primary = await usage_repo.latest_by_account(
-                            window="primary",
-                            account_ids=selected_account_ids,
-                        )
-                        after_secondary = await usage_repo.latest_by_account(
-                            window="secondary",
-                            account_ids=selected_account_ids,
-                        )
-                        after_monthly = await usage_repo.latest_by_account(
-                            window="monthly",
-                            account_ids=selected_account_ids,
-                        )
-                        dashboard_settings = await settings_repo.get_or_create()
-                        refreshed_accounts = await accounts_repo.list_accounts(refresh_existing=True)
+                refresh_result = await updater.refresh_accounts([selected_account], before_primary)
+                usage_written = refresh_result.usage_written
+                fetch_succeeded = refresh_result.fetch_succeeded
+                async with get_background_session() as session:
+                    dashboard_settings = await SettingsRepository(session).get_or_create()
+                    detach_session_objects(session)
+                if not usage_written and (not fetch_succeeded or not dashboard_settings.limit_warmup_enabled):
+                    if cycle_complete:
+                        await _invalidate_usage_refresh_caches()
+                        await self.notifier.check()
+                    return _usage_refresh_slice_seconds(self.interval_seconds, account_count)
+                async with get_background_session() as session:
+                    usage_repo = UsageRepository(session)
+                    accounts_repo = AccountsRepository(session)
+                    after_primary = await usage_repo.latest_by_account(
+                        window="primary",
+                        account_ids=selected_account_ids,
+                    )
+                    after_secondary = await usage_repo.latest_by_account(
+                        window="secondary",
+                        account_ids=selected_account_ids,
+                    )
+                    after_monthly = await usage_repo.latest_by_account(
+                        window="monthly",
+                        account_ids=selected_account_ids,
+                    )
+                    stagger_accounts = None
+                    if (
+                        usage_written
+                        and dashboard_settings.limit_warmup_enabled
+                        and dashboard_settings.limit_warmup_staggered_idle_enabled
+                    ):
+                        stagger_accounts = await accounts_repo.list_accounts(refresh_existing=True)
                         refreshed_selected_accounts = [
-                            account for account in refreshed_accounts if account.id == selected_account.id
+                            account for account in stagger_accounts if account.id == selected_account.id
                         ]
-                        resolved = await _resolve_reset_evidence(
-                            accounts=refreshed_selected_accounts,
-                            usage_repo=usage_repo,
-                            before_monthly=before_monthly,
-                            after_monthly=after_monthly,
+                    else:
+                        refreshed_selected_accounts = await accounts_repo.list_accounts_by_ids(
+                            selected_account_ids, refresh_existing=True
                         )
-                        detach_session_objects(session)
-                    warmup_before_monthly = dict(before_monthly)
-                    warmup_after_monthly = dict(after_monthly)
-                    for account_id, account_evidence in resolved.warmup.items():
-                        warmup_before_monthly[account_id] = account_evidence.before
-                        warmup_after_monthly[account_id] = account_evidence.after
+                    resolved = await _resolve_reset_evidence(
+                        accounts=refreshed_selected_accounts,
+                        usage_repo=usage_repo,
+                        before_monthly=before_monthly,
+                        after_monthly=after_monthly,
+                    )
+                    current_secondary = _select_long_window_entries(
+                        accounts=refreshed_selected_accounts,
+                        monthly_entries=after_monthly,
+                        secondary_entries=after_secondary,
+                    )
+                    eligibility = is_short_window_primary_sample(
+                        selected_account.id,
+                        primary=after_primary,
+                        secondary=current_secondary,
+                    )
+                    if eligibility is not None:
+                        self._stagger_short_window_eligible[selected_account.id] = eligibility
+                    if stagger_accounts is not None:
+                        active_ids = {account.id for account in stagger_accounts}
+                        for stale_id in list(self._stagger_short_window_eligible):
+                            if stale_id not in active_ids:
+                                del self._stagger_short_window_eligible[stale_id]
+                        stagger_accounts = [
+                            account
+                            for account in stagger_accounts
+                            if self._stagger_short_window_eligible.get(account.id, True)
+                        ]
+                    warmup_reset_evidence = {
+                        (account_id, evidence.window): UsageResetEvidence(before=evidence.before, after=evidence.after)
+                        for account_id, evidence in resolved.warmup.items()
+                    }
+                    if fetch_succeeded:
+                        warmup_reset_evidence.update(
+                            await recover_current_reset_evidence(
+                                accounts=refreshed_selected_accounts,
+                                settings=dashboard_settings,
+                                primary=after_primary,
+                                secondary=current_secondary,
+                                usage_repo=usage_repo,
+                                warmup_repo=LimitWarmupRepository(session),
+                                now=usage_updater_module.utcnow(),
+                            )
+                        )
+                    detach_session_objects(session)
+                if usage_written:
                     async with get_background_session() as session:
                         await reconcile_recoverable_account_statuses(
                             accounts_repo=AccountsRepository(session),
@@ -288,36 +346,37 @@ class UsageRefreshScheduler:
                             reset_evidence=resolved.recovery,
                             dashboard_settings=dashboard_settings,
                         )
-                    warmup_service = LimitWarmupService(
-                        cast(Any, _BackgroundLimitWarmupRepository()),
-                        cast(Any, _BackgroundRequestLogsRepository()),
-                        sender=StreamingLimitWarmupSender(
-                            cast(AccountsRepository, BackgroundAccountsRepository()),
-                            accounts_repo_factory=_background_accounts_repo,
-                        ),
-                    )
-                    await warmup_service.run_after_usage_refresh(
+                warmup_service = LimitWarmupService(
+                    cast(Any, _BackgroundLimitWarmupRepository()),
+                    cast(Any, _BackgroundRequestLogsRepository()),
+                    sender=StreamingLimitWarmupSender(
+                        cast(AccountsRepository, BackgroundAccountsRepository()),
+                        accounts_repo_factory=_background_accounts_repo,
+                    ),
+                )
+                await warmup_service.run_after_usage_refresh(
+                    accounts=refreshed_selected_accounts,
+                    stagger_accounts=stagger_accounts,
+                    settings=dashboard_settings,
+                    before_primary=before_primary,
+                    before_secondary=_select_long_window_entries(
                         accounts=refreshed_selected_accounts,
-                        stagger_accounts=refreshed_accounts,
-                        settings=dashboard_settings,
-                        before_primary=before_primary,
-                        before_secondary=_select_long_window_entries(
-                            accounts=refreshed_selected_accounts,
-                            monthly_entries=warmup_before_monthly,
-                            secondary_entries=before_secondary,
-                        ),
-                        after_primary=after_primary,
-                        after_secondary=_select_long_window_entries(
-                            accounts=refreshed_selected_accounts,
-                            monthly_entries=warmup_after_monthly,
-                            secondary_entries=after_secondary,
-                        ),
-                        previous_plan_types=previous_plan_types,
-                        refresh_started_at=refresh_started_at,
-                        usage_refresh_interval_seconds=self.interval_seconds,
-                    )
+                        monthly_entries=before_monthly,
+                        secondary_entries=before_secondary,
+                    ),
+                    after_primary=after_primary,
+                    after_secondary=current_secondary,
+                    usage_limit_secondary=after_secondary,
+                    usage_limit_monthly=after_monthly,
+                    previous_plan_types=previous_plan_types,
+                    refresh_started_at=refresh_started_at,
+                    usage_refresh_interval_seconds=self.interval_seconds,
+                    reset_evidence=warmup_reset_evidence,
+                    usage_written=usage_written,
+                )
                 if cycle_complete:
                     await _invalidate_usage_refresh_caches()
+                    await self.notifier.check()
             except Exception:
                 logger.exception("Usage refresh loop failed")
                 return float(self.interval_seconds)
@@ -384,7 +443,12 @@ async def reconcile_recoverable_account_statuses(
     dashboard toggle exactly like a request-path state build (``None`` = the
     environment layer, for callers without a row).
     """
-    candidates = [account for account in accounts if account.status in _RECOVERABLE_ACCOUNT_STATUSES]
+    candidates = [
+        account
+        for account in accounts
+        if account.status in _RECOVERABLE_ACCOUNT_STATUSES
+        and not reauth_reason_blocks_routing(account.deactivation_reason)
+    ]
     if not candidates:
         return 0
     routing_tunables = effective_routing_tunables(dashboard_settings)
@@ -497,18 +561,26 @@ def _short_window_blocks_recovery(entry: UsageHistory | None, *, account: Accoun
       (an unrecognized stored plan, which ``coerce_account_plan_type``
       preserves) is not evidence that a reported window does not exist, so it
       does not exclude the slot.
+    * A stored no-data placeholder is not an available short-window sample.
+      With positive or unknown primary capacity, it cannot justify early
+      recovery from a confirmed long-window reset.
     * An elapsed window is stale exhaustion evidence rather than a live block
       (see "Usage refresh does not trust elapsed reset windows"), which also
       covers upstream having stopped reporting the short window. A 100% row with
       no reset metadata is treated as current because nothing proves it rolled.
     """
 
-    if entry is None or entry.used_percent < 100.0:
+    if entry is None:
         return False
     if _is_long_window_minutes(entry.window_minutes):
         return False
     capacity = capacity_for_plan(account.plan_type, "primary")
     if capacity is not None and capacity <= 0:
+        return False
+    used_percent = usage_history_to_window_row(entry).used_percent
+    if used_percent is None:
+        return True
+    if used_percent < 100.0:
         return False
     return entry.reset_at is None or entry.reset_at > now
 
@@ -560,7 +632,8 @@ def _confirmed_window_reset_recovery(
         return False
     if not usage_reset_confirmed(before=before, after=after):
         return False
-    if after.used_percent >= 100.0 or latest.used_percent >= 100.0:
+    latest_used_percent = usage_history_to_window_row(latest).used_percent
+    if after.used_percent >= 100.0 or latest_used_percent is None or latest_used_percent >= 100.0:
         return False
     if window != "primary" and _short_window_blocks_recovery(latest_by_window.get("primary"), account=account, now=now):
         return False
@@ -579,8 +652,8 @@ async def _resolve_reset_evidence(
 ) -> _ResolvedResetEvidence:
     """Resolve reset transitions for warm-up and, separately, for recovery.
 
-    The in-cycle monthly pair feeds reset-confirmed warm-up for every account
-    and is unchanged. For a blocked account the persisted lookup additionally
+    The in-cycle monthly pair feeds reset-confirmed warm-up for every account.
+    For a blocked account the persisted lookup additionally
     searches each quota-window slot for a post-block transition anchored to the
     account's own ``reset_at``, so recovery works after a restart and for
     whichever window upstream actually blocked -- the paid 5h/7d primary and

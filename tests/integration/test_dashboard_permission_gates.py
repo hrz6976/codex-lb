@@ -26,6 +26,7 @@ from app.core.auth.dashboard_access import (
     legacy_permissions,
 )
 from app.core.auth.dashboard_mode import DashboardAuthMode
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -178,6 +179,13 @@ async def test_security_boundary_mutations_require_security_write(
         Permission.SECURITY_WRITE,
     )
     _assert_permission_required(
+        await async_client.post(
+            "/api/settings/upstream-proxy/nordvpn/import",
+            json={"servers": [{"proxyHost": "us101.proxy.nordvpn.com"}]},
+        ),
+        Permission.SECURITY_WRITE,
+    )
+    _assert_permission_required(
         await async_client.post("/api/dashboard-auth/guest/password", json={"password": "guest-secret-1"}),
         Permission.SECURITY_WRITE,
     )
@@ -221,6 +229,7 @@ async def test_admin_preset_is_unaffected(
     _use_principal(app_instance, monkeypatch, admin_principal(auth_mode=DashboardAuthMode.STANDARD))
 
     assert (await async_client.get("/api/audit-logs")).status_code == 200
+    await prepare_read_snapshot("/api/dashboard/overview")
     assert (await async_client.get("/api/dashboard/overview")).status_code == 200
     assert (await async_client.put("/api/settings", json={"stickyThreadsEnabled": True})).status_code == 200
     assert (await async_client.post("/api/accounts/missing/export/auth")).status_code == 404
@@ -274,6 +283,7 @@ async def test_guest_reads_masked_account_identity(
     assert "alice" not in listing.text
     assert "chatgpt-account-123" not in listing.text
 
+    await prepare_read_snapshot("/api/dashboard/overview")
     overview = await async_client.get("/api/dashboard/overview")
     assert overview.status_code == 200, overview.text
     assert "alice" not in overview.text
@@ -437,6 +447,7 @@ async def test_guest_cannot_read_privileged_topology_surfaces(
         _assert_permission_required(await async_client.get(path), permission)
 
     # Guest-safe aggregate reads keep working.
+    await prepare_read_snapshot("/api/reports")
     for path in ("/api/usage/summary", "/api/reports", "/api/request-logs", "/api/models"):
         response = await async_client.get(path)
         assert response.status_code == 200, (path, response.text)
@@ -489,9 +500,11 @@ async def test_guest_reads_api_usage_but_cannot_mutate_keys(
         ("PATCH", f"/api/api-keys/{key_id}", {"name": "forbidden"}),
         ("POST", f"/api/api-keys/{key_id}/regenerate", {}),
         ("DELETE", f"/api/api-keys/{key_id}", None),
+        ("PUT", "/api/settings/notifications", {"barkUrl": None}),
     ):
         response = await async_client.request(method, path, json=body)
         assert response.status_code == 403, response.text
+    assert (await async_client.get("/api/settings/notifications")).status_code == 403
     keys = (await async_client.get("/api/api-keys/")).json()
     assert len(keys) == 1
     assert keys[0]["name"] == "guest-visible-key"

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from typing import Literal
+from urllib.parse import urlparse
 
-from pydantic import Field, StrictInt, field_validator
+from pydantic import Field, SecretStr, StrictInt, field_validator
 
 from app.modules.shared.schemas import DashboardModel
 
@@ -92,8 +93,9 @@ class DashboardSettingsResponse(DashboardModel):
     auto_redeem_reset_credits_before_expiry: bool
     show_reset_credit_expiry_badge: bool
     routing_strategy: str = Field(
-        pattern=r"^(usage_weighted|round_robin|capacity_weighted|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$"
+        pattern=r"^(usage_weighted|round_robin|capacity_weighted|weekly_first|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$"
     )
+    subagent_account_preference: str = Field(pattern=r"^(off|parent_bound_only|always)$")
     relative_availability_power: float = Field(gt=0.0)
     relative_availability_top_k: int = Field(ge=1, le=20)
     single_account_id: str | None = None
@@ -126,7 +128,7 @@ class DashboardSettingsResponse(DashboardModel):
     limit_warmup_model: str = Field(min_length=1, max_length=128)
     limit_warmup_prompt: str = Field(min_length=1, max_length=512)
     limit_warmup_cooldown_seconds: int = Field(ge=60)
-    limit_warmup_exhausted_threshold_percent: float = Field(gt=0.0, le=100.0)
+    limit_warmup_exhausted_threshold_percent: float = Field(ge=0.0, le=100.0)
     limit_warmup_idle_threshold_percent: float = Field(gt=0.0, le=100.0)
     limit_warmup_min_available_percent: float = Field(gt=0.0, le=100.0)
     weekly_pace_working_days: str = _DEFAULT_WEEKLY_PACE_WORKING_DAYS
@@ -182,6 +184,7 @@ class DashboardSettingsResponse(DashboardModel):
     upstream_connect_timeout_seconds: float
     proxy_request_budget_seconds: float
     compact_request_budget_seconds: float
+    compact_request_budget_inherited_seconds: float
     transcription_request_budget_seconds: float
     stream_idle_timeout_seconds: float
     proxy_downstream_websocket_idle_timeout_seconds: float
@@ -268,7 +271,11 @@ class DashboardSettingsUpdateRequest(DashboardModel):
     show_reset_credit_expiry_badge: bool | None = None
     routing_strategy: str | None = Field(
         default=None,
-        pattern=r"^(usage_weighted|round_robin|capacity_weighted|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$",
+        pattern=r"^(usage_weighted|round_robin|capacity_weighted|weekly_first|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$",
+    )
+    subagent_account_preference: str | None = Field(
+        default=None,
+        pattern=r"^(off|parent_bound_only|always)$",
     )
     relative_availability_power: float | None = Field(default=None, gt=0.0)
     relative_availability_top_k: int | None = Field(default=None, ge=1, le=20)
@@ -298,7 +305,7 @@ class DashboardSettingsUpdateRequest(DashboardModel):
     limit_warmup_model: str | None = Field(default=None, min_length=1, max_length=128)
     limit_warmup_prompt: str | None = Field(default=None, min_length=1, max_length=512)
     limit_warmup_cooldown_seconds: int | None = Field(default=None, ge=60)
-    limit_warmup_exhausted_threshold_percent: float | None = Field(default=None, gt=0.0, le=100.0)
+    limit_warmup_exhausted_threshold_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     limit_warmup_idle_threshold_percent: float | None = Field(default=None, gt=0.0, le=100.0)
     limit_warmup_min_available_percent: float | None = Field(default=None, gt=0.0, le=100.0)
     weekly_pace_working_days: str | None = None
@@ -457,6 +464,67 @@ class UpstreamProxyEndpointTestResponse(DashboardModel):
     error: str | None = None
 
 
+class NordVpnDetectionResponse(DashboardModel):
+    credentials_source: Literal["saved", "none"]
+    proxy_scheme: str = "https"
+    proxy_port: int = 89
+
+
+class NordVpnServerResponse(DashboardModel):
+    id: str
+    name: str
+    server: str
+    hostname: str
+    proxy_host: str
+    country_code: str
+    country: str
+    city: str | None = None
+    load: int = Field(ge=0, le=100)
+
+
+class NordVpnCountryResponse(DashboardModel):
+    code: str
+    name: str
+    server_count: int = Field(ge=1)
+    servers: list[NordVpnServerResponse]
+
+
+class NordVpnCatalogResponse(DashboardModel):
+    countries: list[NordVpnCountryResponse]
+    total_servers: int = Field(ge=0)
+
+
+class NordVpnTestRequest(DashboardModel):
+    username: str | None = Field(default=None, max_length=255)
+    password: str | None = Field(default=None, max_length=1024)
+    proxy_host: str | None = Field(default=None, max_length=253)
+
+
+class NordVpnTestResponse(DashboardModel):
+    server: str
+    ip: str
+    elapsed_ms: int = Field(ge=0)
+
+
+class NordVpnImportServerRequest(DashboardModel):
+    proxy_host: str = Field(min_length=1, max_length=253)
+    country_code: str | None = Field(default=None, max_length=8)
+    city: str | None = Field(default=None, max_length=96)
+
+
+class NordVpnImportRequest(DashboardModel):
+    username: str | None = Field(default=None, max_length=255)
+    password: str | None = Field(default=None, max_length=1024)
+    servers: list[NordVpnImportServerRequest] = Field(min_length=1, max_length=10000)
+    pool_name: str | None = Field(default=None, max_length=128)
+
+
+class NordVpnImportResponse(DashboardModel):
+    imported: list[UpstreamProxyEndpointResponse]
+    skipped_count: int = Field(ge=0)
+    pool_id: str | None = None
+
+
 class UpstreamProxyPoolCreateRequest(DashboardModel):
     name: str = Field(min_length=1, max_length=128)
     endpoint_ids: list[str] = Field(default_factory=list)
@@ -494,3 +562,33 @@ class UpstreamProxyAdminResponse(DashboardModel):
     endpoints: list[UpstreamProxyEndpointResponse]
     pools: list[UpstreamProxyPoolResponse]
     bindings: list[AccountProxyBindingResponse]
+
+
+class BarkSettingsResponse(DashboardModel):
+    configured: bool
+
+
+class BarkSettingsUpdateRequest(DashboardModel):
+    bark_url: SecretStr | None
+
+    @field_validator("bark_url")
+    @classmethod
+    def validate_bark_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        parsed = urlparse(raw)
+        _ = parsed.port  # Validate the port before accepting a destination.
+        if (
+            any(character.isspace() for character in raw)
+            or parsed.scheme not in ("https", "http")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or parsed.params
+            or not parsed.path.rstrip("/").rsplit("/", 1)[-1]
+        ):
+            raise ValueError("Bark URL requires an HTTP(S) server and device key without userinfo, query or fragment")
+        return value

@@ -8,12 +8,16 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { AccountActions } from "@/features/accounts/components/account-actions";
+import { AccountSubscriptionInfo } from "./account-subscription-info";
+import { AccountSubscriptionDialog } from "./account-subscription-dialog";
 import { AccountProxyBinding } from "@/features/accounts/components/account-proxy-binding";
 import { AccountTokenInfo } from "@/features/accounts/components/account-token-info";
 import { AccountUsagePanel } from "@/features/accounts/components/account-usage-panel";
 import type {
   AccountRoutingPolicy,
+  AccountSubscriptionInfoRequest,
   AccountSummary,
+  AccountUsageLimitUpdateRequest,
   AccountUsageResetCredits,
 } from "@/features/accounts/schemas";
 import { useAccountTrends } from "@/features/accounts/hooks/use-accounts";
@@ -35,6 +39,7 @@ export type AccountDetailProps = {
   onProbe: (accountId: string) => void;
   onResetUsage: (accountId: string) => void;
   onSetAlias: (accountId: string, alias: string | null) => Promise<unknown>;
+  onSetSubscriptionInfo?: (accountId: string, payload: AccountSubscriptionInfoRequest) => Promise<unknown>;
   onDelete: (accountId: string) => void;
   onReauth: () => void;
   onExportAuth: (accountId: string) => void;
@@ -44,6 +49,10 @@ export type AccountDetailProps = {
   onRoutingPolicyChange: (
     accountId: string,
     routingPolicy: AccountRoutingPolicy,
+  ) => void;
+  onUsageLimitChange: (
+    accountId: string,
+    update: AccountUsageLimitUpdateRequest,
   ) => void;
   onSecurityWorkAuthorizedChange: (accountId: string, enabled: boolean) => void;
   upstreamProxyAdmin?: UpstreamProxyAdmin | null;
@@ -64,6 +73,7 @@ export function AccountDetail({
   onProbe,
   onResetUsage,
   onSetAlias,
+  onSetSubscriptionInfo,
   onDelete,
   onReauth,
   onExportAuth,
@@ -71,6 +81,7 @@ export function AccountDetail({
   showResetCreditExpiryBadge = true,
   onLimitWarmupChange,
   onRoutingPolicyChange,
+  onUsageLimitChange,
   onSecurityWorkAuthorizedChange,
   upstreamProxyAdmin = null,
   onProxyBindingSave,
@@ -152,6 +163,10 @@ export function AccountDetail({
         </p>
       </div>
 
+      <AccountSubscriptionInfo expiresOn={account.subscriptionExpiresOn} sellerUrl={account.sellerUrl} />
+      {onSetSubscriptionInfo ? (
+        <AccountSubscriptionDialog key={account.accountId} account={account} readOnly={readOnly} busy={busy} onSave={onSetSubscriptionInfo} />
+      ) : null}
       {onProxyBindingSave ? (
         <AccountProxyBinding
           account={account}
@@ -186,6 +201,7 @@ export function AccountDetail({
         showResetCreditExpiryBadge={showResetCreditExpiryBadge}
         onLimitWarmupChange={onLimitWarmupChange}
         onRoutingPolicyChange={onRoutingPolicyChange}
+        onUsageLimitChange={onUsageLimitChange}
         onSecurityWorkAuthorizedChange={onSecurityWorkAuthorizedChange}
       />
     </div>

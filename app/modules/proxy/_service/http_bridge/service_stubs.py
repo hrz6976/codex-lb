@@ -220,6 +220,10 @@ def _responses_request_contains_input_image(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_responses_request_contains_input_image")(*args, **kwargs)
 
 
+def _responses_request_requires_image_bridge_bypass(*args: Any, **kwargs: Any) -> Any:
+    return _service_global("_responses_request_requires_image_bridge_bypass")(*args, **kwargs)
+
+
 def _responses_request_uses_image_generation(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_responses_request_uses_image_generation")(*args, **kwargs)
 
@@ -366,6 +370,12 @@ def _classify_upstream_close(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_classify_upstream_close")(*args, **kwargs)
 
 
+def _upstream_websocket_payload_too_large_message(*args: Any, **kwargs: Any) -> Any:
+    from app.core.clients.proxy_websocket import upstream_websocket_payload_too_large_message as message
+
+    return message(*args, **kwargs)
+
+
 def _is_account_neutral_transport_drop(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_is_account_neutral_transport_drop")(*args, **kwargs)
 
@@ -404,6 +414,10 @@ def _assign_websocket_response_id(*args: Any, **kwargs: Any) -> Any:
 
 def _find_websocket_request_state_by_response_id(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_find_websocket_request_state_by_response_id")(*args, **kwargs)
+
+
+def _is_response_output_event(*args: Any, **kwargs: Any) -> Any:
+    return _service_global("_is_response_output_event")(*args, **kwargs)
 
 
 def _match_websocket_request_state_for_anonymous_event(*args: Any, **kwargs: Any) -> Any:

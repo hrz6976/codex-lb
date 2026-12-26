@@ -23,6 +23,15 @@ class SettingsRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
+    async def set_bark_url(self, encrypted: bytes | None) -> None:
+        settings = await self.get_or_create()
+        settings.bark_url_encrypted = encrypted
+        try:
+            await self._session.commit()
+        except StaleDataError as exc:
+            await self._session.rollback()
+            raise DashboardSettingsConflictError("Settings changed; reload and retry") from exc
+
     async def list_active_password_users(self) -> Sequence[DashboardUser]:
         """Accounts the TOTP requirements bind (roles loaded for the admin-level check)."""
 
@@ -85,6 +94,7 @@ class SettingsRepository:
             auto_redeem_reset_credits_before_expiry=False,
             show_reset_credit_expiry_badge=True,
             routing_strategy="capacity_weighted",
+            subagent_account_preference="off",
             relative_availability_power=2.0,
             relative_availability_top_k=5,
             single_account_id=None,
@@ -107,7 +117,7 @@ class SettingsRepository:
             limit_warmup_model="auto",
             limit_warmup_prompt="Say OK.",
             limit_warmup_cooldown_seconds=3600,
-            limit_warmup_exhausted_threshold_percent=99.0,
+            limit_warmup_exhausted_threshold_percent=0.0,
             limit_warmup_idle_threshold_percent=1.0,
             limit_warmup_min_available_percent=100.0,
             weekly_pace_working_days="0,1,2,3,4,5,6",
@@ -179,6 +189,7 @@ class SettingsRepository:
         auto_redeem_reset_credits_before_expiry: bool | None = None,
         show_reset_credit_expiry_badge: bool | None = None,
         routing_strategy: str | None = None,
+        subagent_account_preference: str | None = None,
         relative_availability_power: float | None = None,
         relative_availability_top_k: int | None = None,
         single_account_id: str | None = None,
@@ -344,6 +355,8 @@ class SettingsRepository:
             settings.show_reset_credit_expiry_badge = show_reset_credit_expiry_badge
         if routing_strategy is not None:
             settings.routing_strategy = routing_strategy
+        if subagent_account_preference is not None:
+            settings.subagent_account_preference = subagent_account_preference
         if relative_availability_power is not None:
             settings.relative_availability_power = relative_availability_power
         if relative_availability_top_k is not None:

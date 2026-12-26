@@ -202,6 +202,45 @@ def capacity_for_plan(plan_type: str | None, window: str) -> float | None:
     return None
 
 
+def monthly_usage_is_current(
+    plan_type: str | None,
+    primary: UsageHistory | AdditionalUsageHistory | UsageWindowRow | None,
+    secondary: UsageHistory | AdditionalUsageHistory | UsageWindowRow | None,
+    monthly: UsageHistory | UsageWindowRow,
+) -> bool:
+    if capacity_for_plan(plan_type, "monthly") is None and monthly.used_percent is None:
+        return False
+    for row in (primary, secondary):
+        if (
+            row is not None
+            and row.window_minutes != 0
+            and not is_monthly_window_minutes(row.window_minutes)
+            and row.recorded_at is not None
+            and monthly.recorded_at is not None
+            and (row.recorded_at - monthly.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+        ):
+            if capacity_for_plan(plan_type, "monthly") is None or is_weekly_window_minutes(row.window_minutes):
+                return False
+    return True
+
+
+def current_usage_with_long_window[Entry: UsageHistory | AdditionalUsageHistory](
+    entry: Entry | None, long_window: UsageHistory | AdditionalUsageHistory | None
+) -> Entry | None:
+    """Ignore an older slot after a monthly-only snapshot replaces it."""
+    if (
+        entry is not None
+        and long_window is not None
+        and long_window.window == "monthly"
+        and long_window.used_percent is not None
+        and long_window.recorded_at is not None
+        and entry.recorded_at is not None
+        and (long_window.recorded_at - entry.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+    ):
+        return None
+    return entry
+
+
 def select_long_window_entry[Secondary: UsageHistory | AdditionalUsageHistory](
     *,
     account: Account,
@@ -289,6 +328,16 @@ def should_use_weekly_primary(
     return _should_prefer_primary_row(primary_row, secondary_row)
 
 
+def should_prefer_weekly_over_monthly(
+    weekly_row: UsageWindowRow,
+    monthly_row: UsageWindowRow,
+) -> bool:
+    """Return True when a weekly row supersedes an older/tie-broken monthly row."""
+    if not is_weekly_window_minutes(weekly_row.window_minutes):
+        return False
+    return _should_prefer_primary_row(weekly_row, monthly_row, prefer_when_no_reset=False)
+
+
 def expire_elapsed_window_rows(
     rows: Iterable[UsageWindowRow],
     *,
@@ -337,7 +386,7 @@ def _has_real_quota_metadata(row: UsageWindowRow) -> bool:
     return row.window_minutes is not None and row.window_minutes > 0 and row.reset_at is not None
 
 
-def _is_no_data_placeholder(row: UsageWindowRow) -> bool:
+def is_no_data_placeholder(row: UsageWindowRow) -> bool:
     """A no-data placeholder is the absence of a measurement, not 0% used.
 
     Such rows (no positive window duration AND no reset deadline) are written
@@ -351,7 +400,12 @@ def _is_no_data_placeholder(row: UsageWindowRow) -> bool:
     return not has_window and row.reset_at is None
 
 
-def _should_prefer_primary_row(primary_row: UsageWindowRow, secondary_row: UsageWindowRow) -> bool:
+def _should_prefer_primary_row(
+    primary_row: UsageWindowRow,
+    secondary_row: UsageWindowRow,
+    *,
+    prefer_when_no_reset: bool = True,
+) -> bool:
     primary_recorded_at = _normalize_recorded_at(primary_row.recorded_at)
     secondary_recorded_at = _normalize_recorded_at(secondary_row.recorded_at)
 
@@ -379,9 +433,9 @@ def _should_prefer_primary_row(primary_row: UsageWindowRow, secondary_row: Usage
     # 0% used, so it must never displace a real weekly sample (otherwise the
     # dashboard jumps to 100% remaining every refresh).
     primary_has_real = _has_real_quota_metadata(primary_row)
-    if primary_has_real and _is_no_data_placeholder(secondary_row):
+    if primary_has_real and is_no_data_placeholder(secondary_row):
         return True
-    if _has_real_quota_metadata(secondary_row) and _is_no_data_placeholder(primary_row):
+    if _has_real_quota_metadata(secondary_row) and is_no_data_placeholder(primary_row):
         return False
 
     # Both real or both placeholder (same fetch / indeterminate ordering):
@@ -392,6 +446,14 @@ def _should_prefer_primary_row(primary_row: UsageWindowRow, secondary_row: Usage
     elif primary_row.reset_at is not None:
         return True
     elif secondary_row.reset_at is not None:
+        return False
+    elif not prefer_when_no_reset:
+        if (
+            primary_recorded_at is not None
+            and secondary_recorded_at is not None
+            and primary_recorded_at != secondary_recorded_at
+        ):
+            return primary_recorded_at > secondary_recorded_at
         return False
 
     # Keep weekly-only semantics stable when no discriminator is available.
